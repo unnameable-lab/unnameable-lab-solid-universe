@@ -126,37 +126,50 @@ press:H+`uniform sampler2D uP,uDv;void main(){float L=texture(uP,vL).x,R=texture
  o=vec4((L+R+B+T-texture(uDv,vUv).x)*.25,0.,0.,1.);}`,
 grad:H+`uniform sampler2D uP,uV;void main(){float L=texture(uP,vL).x,R=texture(uP,vR).x,T=texture(uP,vT).x,B=texture(uP,vB).x;
  o=vec4(texture(uV,vUv).xy-vec2(R-L,T-B),0.,1.);}`,
-phase:H+`uniform sampler2D uT,uV,uC;uniform vec2 uTx;uniform float uMode,uTime,uRate,uCool,uNuc,uFlank;
+phase:H+`uniform sampler2D uT,uV,uC,uM;uniform vec2 uTx;uniform float uMode,uTime,uRate,uCool,uNuc,uFlank;
 // freezing is decided by the flow: drive = undercooling - mixing (speed + vorticity) - latent heat of fresh neighbours
-void main(){vec4 s=texture(uT,vUv);
+void main(){vec4 s=texelFetch(uT,ivec2(gl_FragCoord.xy),0); // exact: a filtered read leaked a trace of r (and orientation 0) into liquid cells next to the solid
  if(uMode>.5&&uMode<1.5){
   if(s.r>0.){s.r=min(1.,s.r+.25);s.b*=.95;}
   else{
    vec2 v=texture(uV,vUv).xy;float w=abs(texture(uC,vUv).x);
    float mixR=length(v)/20.+w/4.;
    float best=0.,ori=0.,heat=0.;
-   for(int i=0;i<8;i++){float a=float(i)*.7854;vec2 dv=vec2(cos(a),sin(a));
-    vec4 n=texture(uT,vUv+dv*uTx*2.);heat+=n.b;
+   // neighbours at distance 1 and 2, read exactly (a filtered read blended orientations toward the liquid's 0;
+   // distance 2 alone split the lattice into interleaved checkerboard grains). Latent heat is counted on the outer ring only.
+   for(int i=0;i<16;i++){float a=float(i%8)*.7854;vec2 dv=vec2(cos(a),sin(a));float rr=i<8?1.:2.;
+    ivec2 q=clamp(ivec2(gl_FragCoord.xy)+ivec2(round(dv*rr)),ivec2(0),textureSize(uT,0)-1);
+    vec4 n=texelFetch(uT,q,0);if(i>=8)heat+=n.b;
     if(n.r>.6){float th=atan(-dv.y,-dv.x);float pref=pow(abs(cos(3.*(th-n.g*1.0472))),6.);
      float p=uFlank+(1.-uFlank)*pref;if(p>best){best=p;ori=n.g;}}}
+   float sc=texture(uM,vUv).r;
    float drive=uCool-mixR-2.2*heat/8.;
    float hh=hash(vUv*vec2(913.,577.)+fract(uTime*7.13)*31.);
-   if(best>0.&&hh<uRate*best*smoothstep(0.,2.5,drive)){
+   // scars pin the front (growth slows to 40% on a scar) and make nucleation easier there (lower threshold, up to 7x rate)
+   if(best>0.&&hh<uRate*best*smoothstep(0.,2.5,drive)*(1.-.6*sc)){
      s.r=.25;s.b=1.;s.g=ori;
      if(hash(vUv*vec2(37.,91.)+fract(uTime))<.0006)s.g=hash(vUv+fract(uTime*.37));}
-   else if(drive>.8&&hh>.999){
-     if(hash(vUv*vec2(171.,53.)+fract(uTime*3.7))<uNuc*min(drive-.8,1.)){s.r=.25;s.b=1.;s.g=hash(vUv*3.1+fract(uTime));}}
+   else if(drive>.8-.6*sc&&hh>.999){
+     if(hash(vUv*vec2(171.,53.)+fract(uTime*3.7))<uNuc*min(drive-.8,1.)*(1.+6.*sc)){s.r=.25;s.b=1.;s.g=hash(vUv*3.1+fract(uTime));}}
   }
  }else if(uMode>1.5){
   float n=vnoise(vUv*vec2(6.,10.)+uTime*.2);
   s.r=max(0.,s.r-uRate*(.2+1.6*n*n));s.b=0.;
  }
  o=s;}`,
+scar:H+`uniform sampler2D uM,uPh;uniform vec2 uTx;
+// memory that survives melting: grain boundaries of the crystal that is about to melt are etched into a fixed scar map
+float bnd(vec2 uv){vec4 c=texture(uPh,uv);if(c.r<.9)return 0.;
+ vec4 r=texture(uPh,uv+vec2(uTx.x,0.)),t=texture(uPh,uv+vec2(0.,uTx.y));
+ float dr=abs(r.g-c.g),dt=abs(t.g-c.g);dr=min(dr,1.-dr);dt=min(dt,1.-dt);
+ return max(dr*step(.9,r.r),dt*step(.9,t.r));}
+void main(){float b=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++)b=max(b,bnd(vUv+vec2(i,j)*uTx));
+ b=smoothstep(.04,.1,b);o=vec4(min(1.,.92*texture(uM,vUv).r+.2*b),0.,0.,1.);}`,
 frac:H+`uniform sampler2D uT;uniform vec2 uN;
 void main(){vec2 cell=floor(gl_FragCoord.xy);float a=0.;
  for(int j=0;j<6;j++)for(int i=0;i<6;i++){vec2 uv=(cell+(vec2(i,j)+.5)/6.)/uN;a+=step(.9,texture(uT,uv).r);}
  o=vec4(a/36.,0.,0.,1.);}`,
-show:H+`uniform sampler2D uD,uPh;uniform vec2 uDT;uniform float uTime;
+show:H+`uniform sampler2D uD,uPh,uM;uniform vec2 uDT;uniform float uTime;
 float lum(vec2 uv){vec3 c=texture(uD,uv).rgb;return dot(1.-exp(-c*1.4),vec3(.3,.5,.2));}
 void main(){
  vec3 c=1.-exp(-texture(uD,vUv).rgb*1.4);float cl=dot(c,vec3(.3,.5,.2));c=clamp(mix(vec3(cl),c,1.55)*(.7+.45*smoothstep(.08,.6,cl)),0.,1.);
@@ -167,6 +180,9 @@ void main(){
  vec3 nl=normalize(vec3(-g*6.,1.));
  vec3 iri=film(h*2.2+length(g)*8.+uTime*.03);
  vec3 liq=mix(c,iri*c*1.7,.35)+pow(max(dot(reflect(-L,nl),V),0.),30.)*.25*h;
+ // scars left by earlier crystals: pale etched lines in the liquid
+ float sc=texture(uM,vUv).r;
+ liq+=vec3(.55,.68,.78)*.18*sqrt(sc);
  // solid: polished crystal section, each grain tinted by its orientation (crossed-polar look)
  float o_=ph.g;
  vec3 ns=normalize(vec3(-g*14.+.09*vec2(cos(o_*6.2832),sin(o_*6.2832)),1.));
@@ -178,6 +194,7 @@ void main(){
  float bd=max(abs(oR-o_)*step(.9,pR),abs(oT-o_)*step(.9,pT));
  sol=mix(sol,sol*.6+vec3(.04),smoothstep(.004,.02,bd));
  float m=smoothstep(.5,1.,phi);
+ sol+=vec3(.5,.6,.7)*.035*sc;
  vec3 col=mix(liq,sol,m);
  float front=smoothstep(.05,.3,phi)*(1.-smoothstep(.7,1.,phi));
  col+=vec3(.75,.93,1.)*front*.9;
@@ -206,7 +223,7 @@ function target(w,h){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
 function pair(w,h){let a=target(w,h),b=target(w,h);return {get r(){return a},get w(){return b},swap(){const t=a;a=b;b=t;}};}
 const FN=[18,32];const fracT=(()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,FN[0],FN[1],0,gl.RGBA,gl.UNSIGNED_BYTE,null);const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);return {t,f,w:FN[0],h:FN[1]};})();
 const fracBuf=new Uint8Array(FN[0]*FN[1]*4);
-const vel=pair(SW,SH),prs=pair(SW,SH),dvg=target(SW,SH),crl=target(SW,SH),dye=pair(DW,DH),pha=pair(DW,DH);
+const vel=pair(SW,SH),prs=pair(SW,SH),dvg=target(SW,SH),crl=target(SW,SH),dye=pair(DW,DH),pha=pair(DW,DH),mem=pair(DW,DH);
 
 let unit=0;
 function tex(t){gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t.t);return unit++;}
@@ -230,7 +247,10 @@ const stateEl=document.getElementById('state'),act=document.getElementById('act'
 const DUR={liquid:13,freeze:75,solid:6,melt:6};
 let mode='liquid',mt=0,time=0,frozen=0,fcount=0;
 const LABEL={liquid:'流体',freeze:'凝固中',solid:'固体',melt:'融解中'};
-function setMode(m){mode=m;mt=0;stateEl.textContent=LABEL[m];act.textContent=(m==='liquid'||m==='melt')?'冷やす':(m==='freeze'?'核を足す':'溶かす');}
+function setMode(m){if(m==='melt'&&mode==='solid')etch();mode=m;mt=0;stateEl.textContent=LABEL[m];act.textContent=(m==='liquid'||m==='melt')?'冷やす':(m==='freeze'?'核を足す':'溶かす');}
+// scars: a fixed map in the container, never cleared; each melt keeps 92% of the old scars and adds 20% of the current grain boundaries
+let cycles=0;
+function etch(){onPair('scar',mem,(u,r)=>{gl.uniform1i(u.uM,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uTx,1/DW,1/DH);});cycles++;}
 function seedAt(x,y){run('seed',pha.w,u=>{gl.uniform1i(u.uT,tex(pha.r));gl.uniform2f(u.uP,x,y);gl.uniform1f(u.uR,.00004);gl.uniform1f(u.uO,Math.random());});pha.swap();}
 function startFreeze(pts){setMode('freeze');frozen=0;(pts||[]).forEach(p=>seedAt(p[0],p[1]));}
 function clearPhase(){[pha.r,pha.w].forEach(t=>{gl.bindFramebuffer(gl.FRAMEBUFFER,t.f);gl.viewport(0,0,t.w,t.h);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);});}
@@ -289,7 +309,7 @@ function step(dt){
     gl.uniform2f(u.uST,1/SW,1/SH);gl.uniform1f(u.uDt,dt);gl.uniform1f(u.uDiss,.9975);gl.uniform1f(u.uDamp,1);gl.uniform1f(u.uKind,1);});
   const pm=mode==='freeze'?1:(mode==='melt'?2:0);
   if(pm){const cool=.5+.08*mt+.003*mt*mt;
-    onPair('phase',pha,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1i(u.uV,tex(vel.r));gl.uniform1i(u.uC,tex(crl));
+    onPair('phase',pha,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1i(u.uV,tex(vel.r));gl.uniform1i(u.uC,tex(crl));gl.uniform1i(u.uM,tex(mem.r));
       gl.uniform2f(u.uTx,1/DW,1/DH);gl.uniform1f(u.uMode,pm);gl.uniform1f(u.uTime,time);
       gl.uniform1f(u.uRate,pm===1?Math.min(1,dt*60*.6):dt*.5);gl.uniform1f(u.uCool,cool);
       gl.uniform1f(u.uFlank,pm===1?Math.min(1,.25+.0006*mt*mt):0);gl.uniform1f(u.uNuc,.004*dt*60);});
@@ -297,12 +317,13 @@ function step(dt){
       gl.readPixels(0,0,FN[0],FN[1],gl.RGBA,gl.UNSIGNED_BYTE,fracBuf);let a=0;for(let i=0;i<fracBuf.length;i+=4)a+=fracBuf[i];
       frozen=a/(255*FN[0]*FN[1]);stateEl.textContent='凝固中 '+Math.round(frozen*100)+'%';}}
 }
+function drawShow(){run('show',null,u=>{gl.uniform1i(u.uD,tex(dye.r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform1i(u.uM,tex(mem.r));gl.uniform2f(u.uDT,1/DW,1/DH);gl.uniform1f(u.uTime,time);});}
 function frame(now){
   const dt=Math.min((now-last)/1000,1/30);last=now;
   step(dt);
-  run('show',null,u=>{gl.uniform1i(u.uD,tex(dye.r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uDT,1/DW,1/DH);gl.uniform1f(u.uTime,time);});
+  drawShow();
   if(snapReq){snapReq=false;const w0=cv.width,h0=cv.height;cv.width=1080;cv.height=1920;
-    run('show',null,u=>{gl.uniform1i(u.uD,tex(dye.r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uDT,1/DW,1/DH);gl.uniform1f(u.uTime,time);});
+    drawShow();
     cv.toBlob(b=>saveStill(b),'image/png');cv.width=w0;cv.height=h0;}
   requestAnimationFrame(frame);
 }
