@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Solid Universe</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Zen+Old+Mincho:wght@500;700&family=Zen+Kaku+Gothic+New:wght@400;500&family=IBM+Plex+Mono:wght@400&display=swap">
+<style>
+/* Layout: one tall LED-like column in the dark, the work itself; a single quiet line of controls under it. Single dark world by choice. */
+:root{
+  --bg:#08090b; --line:#22262d; --fg:#dfe3e7; --muted:#858d97; --accent:#bfe3ee;
+  --f-display:"Zen Old Mincho","Hiragino Mincho ProN","Yu Mincho",serif;
+  --f-body:"Zen Kaku Gothic New","Hiragino Sans","Yu Gothic",system-ui,sans-serif;
+  --f-mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+  color-scheme:dark;
+}
+html,body{background:var(--bg);color:var(--fg)}
+body{font-family:var(--f-body);font-size:14px;line-height:1.6;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:18px 32px}
+.wrap{display:flex;flex-direction:column;align-items:center;gap:14px}
+header{text-align:center;display:flex;flex-direction:column;gap:2px}
+h1{font-family:var(--f-display);font-weight:700;font-size:22px;letter-spacing:.06em;margin:0}
+h1 small{font-weight:500;font-size:13px;color:var(--muted);letter-spacing:.2em;margin-left:10px}
+.stage{position:relative;width:min(100%,calc(80vh * 9 / 16));aspect-ratio:9/16;max-width:100%;background:#000;border:1px solid var(--line)}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}
+.nogl{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;color:var(--muted)}
+.bar{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:10px 14px;width:min(100%,520px)}
+.state{font-family:var(--f-mono);font-size:12px;letter-spacing:.12em;color:var(--accent);min-width:7em;text-align:center}
+button{font:inherit;font-size:13px;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:3px;padding:6px 14px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.auto{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
+.auto input{accent-color:var(--accent)}
+.recmsg{font-family:var(--f-mono);font-size:12px;color:var(--muted);text-align:center;min-height:1.4em;margin:0}
+.rec-on{border-color:#e0625a!important;color:#ffb3ad}
+video.prev{width:min(100%,280px);border:1px solid var(--line)}
+.hint{font-size:12.5px;color:var(--muted);text-align:center;max-width:46ch}
+</style>
+<style>html,body{margin:0;min-height:100%}img{max-width:100%}[hidden]{display:none!important}</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header><h1>Solid Universe<small>固まる宇宙</small></h1></header>
+  <div class="stage" id="stage">
+    <canvas id="c" aria-label="流れている光の流体が、結晶の成長とともに固まっていく映像"></canvas>
+  </div>
+  <div class="bar">
+    <span class="state" id="state">流体</span>
+    <button id="act" type="button">冷やす</button>
+    <button id="rec" type="button">録画</button>
+    <button id="snap" type="button">静止画</button>
+    <label class="auto"><input id="auto" type="checkbox" checked>自動で繰り返す</label>
+  </div>
+  <p class="recmsg" id="recmsg" aria-live="polite"></p>
+  <p class="hint">冷やし始めると、流れの穏やかな所から自然に凍り、渦の強い所ほど最後まで液体で残ります。なぞってかき回せば凍るのを遅らせられます。タップで核を置けます。固まった後のタップで融けます。</p>
+</div>
+
+<script>
+(()=>{
+const stage=document.getElementById('stage'),cv=document.getElementById('c');
+function fail(m){const d=document.createElement('div');d.className='nogl';d.textContent=m;stage.appendChild(d);}
+const gl=cv.getContext('webgl2',{antialias:false,alpha:false});
+if(!gl){fail('このブラウザでは WebGL2 が使えないため表示できません。');return;}
+if(!(gl.getExtension('EXT_color_buffer_float')||gl.getExtension('EXT_color_buffer_half_float'))){fail('この端末では浮動小数点テクスチャに描画できないため表示できません。');return;}
+
+const AR=9/16, SH=288, SW=Math.round(SH*AR), DH=720, DW=Math.round(DH*AR), NS=5;
+
+const VS=`#version 300 es
+layout(location=0) in vec2 aPos; uniform vec2 uTexel;
+out vec2 vUv,vL,vR,vT,vB;
+void main(){vUv=aPos*.5+.5;vL=vUv-vec2(uTexel.x,0.);vR=vUv+vec2(uTexel.x,0.);vT=vUv+vec2(0.,uTexel.y);vB=vUv-vec2(0.,uTexel.y);gl_Position=vec4(aPos,0.,1.);}`;
+const H=`#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 vUv,vL,vR,vT,vB; out vec4 o;
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float vnoise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
+ float a=hash(i),b=hash(i+vec2(1,0)),c=hash(i+vec2(0,1)),d=hash(i+vec2(1,1));return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);}
+vec3 film(float x){return .5+.5*cos(6.2832*(x+vec3(0.,.33,.67)));}
+`;
+const FS={
+init:H+`void main(){vec2 p=vUv*vec2(${AR},1.);
+ float n=vnoise(p*3.)*.6+vnoise(p*9.+4.)*.4;
+ vec3 c=film(n*1.6+vUv.y*.7)*(.25+.75*smoothstep(.3,.8,vnoise(p*5.-2.)));o=vec4(c*.75,1.);}`,
+splat:H+`uniform sampler2D uT,uPh;uniform vec2 uP;uniform vec3 uC;uniform float uR;
+void main(){vec2 d=(vUv-uP)*vec2(${AR},1.);float m=1.-smoothstep(.15,.6,texture(uPh,vUv).r);
+ o=texture(uT,vUv)+vec4(uC*exp(-dot(d,d)/uR)*m,0.);}`,
+seed:H+`uniform sampler2D uT;uniform vec2 uP;uniform float uR,uO;
+void main(){vec2 d=(vUv-uP)*vec2(${AR},1.);vec4 s=texture(uT,vUv);if(dot(d,d)<uR)s=vec4(1.,uO,0.,1.);o=s;}`,
+stir:H+`uniform sampler2D uV,uPh;uniform vec4 uS[${NS}];uniform float uDt;
+void main(){vec2 v=texture(uV,vUv).xy;float m=1.-smoothstep(.15,.6,texture(uPh,vUv).r);
+ for(int i=0;i<${NS};i++){vec2 d=(vUv-uS[i].xy)*vec2(${AR},1.);float r2=dot(d,d);
+  v+=uS[i].z*vec2(-d.y,d.x)*exp(-r2/.006)*uDt*m;}
+ o=vec4(v,0.,1.);}`,
+inject:H+`uniform sampler2D uD,uPh;uniform vec4 uS[${NS}];uniform vec3 uC[${NS}];uniform float uDt;
+void main(){vec3 c=texture(uD,vUv).rgb;float m=1.-smoothstep(.15,.6,texture(uPh,vUv).r);
+ for(int i=0;i<${NS};i++){vec2 d=(vUv-uS[i].xy)*vec2(${AR},1.);c+=uC[i]*exp(-dot(d,d)/.00025)*uDt*.7*m;}
+ o=vec4(c,1.);}`,
+advect:H+`uniform sampler2D uV,uS,uPh;uniform vec2 uST;uniform float uDt,uDiss,uDamp,uKind;
+void main(){vec2 co=vUv-uDt*texture(uV,vUv).xy*uST;vec4 r=texture(uS,co);
+ float ph=smoothstep(.15,.6,texture(uPh,vUv).r);
+ if(uKind<.5){r.xy*=uDiss*uDamp*(1.-ph);}
+ else{r=mix(r*uDiss,texture(uS,vUv),ph);}
+ o=r;}`,
+curl:H+`uniform sampler2D uV;void main(){float L=texture(uV,vL).y,R=texture(uV,vR).y,T=texture(uV,vT).x,B=texture(uV,vB).x;o=vec4(.5*(R-L-T+B),0.,0.,1.);}`,
+vort:H+`uniform sampler2D uV,uC;uniform float uK,uDt;
+void main(){float L=texture(uC,vL).x,R=texture(uC,vR).x,T=texture(uC,vT).x,B=texture(uC,vB).x,C=texture(uC,vUv).x;
+ vec2 f=.5*vec2(abs(T)-abs(B),abs(R)-abs(L));f/=length(f)+1e-4;f*=uK*C;f.y*=-1.;
+ vec2 v=texture(uV,vUv).xy+f*uDt;o=vec4(clamp(v,-1500.,1500.),0.,1.);}`,
+div:H+`uniform sampler2D uV;void main(){float L=texture(uV,vL).x,R=texture(uV,vR).x,T=texture(uV,vT).y,B=texture(uV,vB).y;
+ vec2 C=texture(uV,vUv).xy;if(vL.x<0.)L=-C.x;if(vR.x>1.)R=-C.x;if(vT.y>1.)T=-C.y;if(vB.y<0.)B=-C.y;o=vec4(.5*(R-L+T-B),0.,0.,1.);}`,
+scale:H+`uniform sampler2D uT;uniform float uK;void main(){o=texture(uT,vUv)*uK;}`,
+press:H+`uniform sampler2D uP,uDv;void main(){float L=texture(uP,vL).x,R=texture(uP,vR).x,T=texture(uP,vT).x,B=texture(uP,vB).x;
+ o=vec4((L+R+B+T-texture(uDv,vUv).x)*.25,0.,0.,1.);}`,
+grad:H+`uniform sampler2D uP,uV;void main(){float L=texture(uP,vL).x,R=texture(uP,vR).x,T=texture(uP,vT).x,B=texture(uP,vB).x;
+ o=vec4(texture(uV,vUv).xy-vec2(R-L,T-B),0.,1.);}`,
+phase:H+`uniform sampler2D uT,uV,uC;uniform vec2 uTx;uniform float uMode,uTime,uRate,uCool,uNuc,uFlank;
+// freezing is decided by the flow: drive = undercooling - mixing (speed + vorticity) - latent heat of fresh neighbours
+void main(){vec4 s=texture(uT,vUv);
+ if(uMode>.5&&uMode<1.5){
+  if(s.r>0.){s.r=min(1.,s.r+.25);s.b*=.95;}
+  else{
+   vec2 v=texture(uV,vUv).xy;float w=abs(texture(uC,vUv).x);
+   float mixR=length(v)/20.+w/4.;
+   float best=0.,ori=0.,heat=0.;
+   for(int i=0;i<8;i++){float a=float(i)*.7854;vec2 dv=vec2(cos(a),sin(a));
+    vec4 n=texture(uT,vUv+dv*uTx*2.);heat+=n.b;
+    if(n.r>.6){float th=atan(-dv.y,-dv.x);float pref=pow(abs(cos(3.*(th-n.g*1.0472))),6.);
+     float p=uFlank+(1.-uFlank)*pref;if(p>best){best=p;ori=n.g;}}}
+   float drive=uCool-mixR-2.2*heat/8.;
+   float hh=hash(vUv*vec2(913.,577.)+fract(uTime*7.13)*31.);
+   if(best>0.&&hh<uRate*best*smoothstep(0.,2.5,drive)){
+     s.r=.25;s.b=1.;s.g=ori;
+     if(hash(vUv*vec2(37.,91.)+fract(uTime))<.0006)s.g=hash(vUv+fract(uTime*.37));}
+   else if(drive>.8&&hh>.999){
+     if(hash(vUv*vec2(171.,53.)+fract(uTime*3.7))<uNuc*min(drive-.8,1.)){s.r=.25;s.b=1.;s.g=hash(vUv*3.1+fract(uTime));}}
+  }
+ }else if(uMode>1.5){
+  float n=vnoise(vUv*vec2(6.,10.)+uTime*.2);
+  s.r=max(0.,s.r-uRate*(.2+1.6*n*n));s.b=0.;
+ }
+ o=s;}`,
+frac:H+`uniform sampler2D uT;uniform vec2 uN;
+void main(){vec2 cell=floor(gl_FragCoord.xy);float a=0.;
+ for(int j=0;j<6;j++)for(int i=0;i<6;i++){vec2 uv=(cell+(vec2(i,j)+.5)/6.)/uN;a+=step(.9,texture(uT,uv).r);}
+ o=vec4(a/36.,0.,0.,1.);}`,
+show:H+`uniform sampler2D uD,uPh;uniform vec2 uDT;uniform float uTime;
+float lum(vec2 uv){vec3 c=texture(uD,uv).rgb;return dot(1.-exp(-c*1.4),vec3(.3,.5,.2));}
+void main(){
+ vec3 c=1.-exp(-texture(uD,vUv).rgb*1.4);float cl=dot(c,vec3(.3,.5,.2));c=clamp(mix(vec3(cl),c,1.55)*(.7+.45*smoothstep(.08,.6,cl)),0.,1.);
+ vec4 ph=texture(uPh,vUv);float phi=ph.r;
+ float h=lum(vUv);vec2 g=vec2(lum(vUv+vec2(uDT.x,0.))-lum(vUv-vec2(uDT.x,0.)),lum(vUv+vec2(0.,uDT.y))-lum(vUv-vec2(0.,uDT.y)));
+ vec3 L=normalize(vec3(-.4,.6,.7)),V=vec3(0,0,1);
+ // liquid: soft surface, oil-film interference
+ vec3 nl=normalize(vec3(-g*6.,1.));
+ vec3 iri=film(h*2.2+length(g)*8.+uTime*.03);
+ vec3 liq=mix(c,iri*c*1.7,.35)+pow(max(dot(reflect(-L,nl),V),0.),30.)*.25*h;
+ // solid: polished crystal section, each grain tinted by its orientation (crossed-polar look)
+ float o_=ph.g;
+ vec3 ns=normalize(vec3(-g*14.+.09*vec2(cos(o_*6.2832),sin(o_*6.2832)),1.));
+ vec3 base=c*1.08;
+ vec3 pol=film(o_*.9+.15);
+ vec3 sol=base*(.72+.55*pol)+pow(max(dot(reflect(-L,ns),V),0.),140.)*.9+.025*pol;
+ float oR=texture(uPh,vUv+vec2(uDT.x,0.)).g,oT=texture(uPh,vUv+vec2(0.,uDT.y)).g;
+ float pR=texture(uPh,vUv+vec2(uDT.x,0.)).r,pT=texture(uPh,vUv+vec2(0.,uDT.y)).r;
+ float bd=max(abs(oR-o_)*step(.9,pR),abs(oT-o_)*step(.9,pT));
+ sol=mix(sol,sol*.6+vec3(.04),smoothstep(.004,.02,bd));
+ float m=smoothstep(.5,1.,phi);
+ vec3 col=mix(liq,sol,m);
+ float front=smoothstep(.05,.3,phi)*(1.-smoothstep(.7,1.,phi));
+ col+=vec3(.75,.93,1.)*front*.9;
+ o=vec4(col,1.);}`
+};
+
+function compile(t,s){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(x));return x;}
+const vs=compile(gl.VERTEX_SHADER,VS);
+const P={};
+try{for(const k in FS){const p=gl.createProgram();gl.attachShader(p,vs);gl.attachShader(p,compile(gl.FRAGMENT_SHADER,FS[k]));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(k+': '+gl.getProgramInfoLog(p));
+  const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const nm=gl.getActiveUniform(p,i).name.replace('[0]','');u[nm]=gl.getUniformLocation(p,nm);}
+  P[k]={p,u};}}catch(e){console.error(e);fail('シェーダーの初期化に失敗しました: '+e.message);return;}
+
+const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+function target(w,h){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,w,h,0,gl.RGBA,gl.HALF_FLOAT,null);
+  const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+  gl.viewport(0,0,w,h);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);return {t,f,w,h};}
+function pair(w,h){let a=target(w,h),b=target(w,h);return {get r(){return a},get w(){return b},swap(){const t=a;a=b;b=t;}};}
+const FN=[18,32];const fracT=(()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,FN[0],FN[1],0,gl.RGBA,gl.UNSIGNED_BYTE,null);const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);return {t,f,w:FN[0],h:FN[1]};})();
+const fracBuf=new Uint8Array(FN[0]*FN[1]*4);
+const vel=pair(SW,SH),prs=pair(SW,SH),dvg=target(SW,SH),crl=target(SW,SH),dye=pair(DW,DH),pha=pair(DW,DH);
+
+let unit=0;
+function tex(t){gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t.t);return unit++;}
+function run(k,dst,set){const p=P[k];gl.useProgram(p.p);unit=0;
+  const w=dst?dst.w:cv.width,h=dst?dst.h:cv.height;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,dst?dst.f:null);gl.viewport(0,0,w,h);
+  if(p.u.uTexel)gl.uniform2f(p.u.uTexel,1/w,1/h);
+  set(p.u);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
+function onPair(k,pr,set){run(k,pr.w,u=>set(u,pr.r));pr.swap();}
+
+// init
+run('init',dye.w,()=>{});dye.swap();
+
+// stirrers
+const st=[];for(let i=0;i<NS;i++)st.push({ax:.11+.12*Math.random(),ay:.09+.12*Math.random(),px:Math.random()*6.3,py:Math.random()*6.3,s:(i%2?-1:1)*(3200+2200*Math.random()),hue:i/NS});
+const S4=new Float32Array(NS*4),C3=new Float32Array(NS*3);
+function film(x){return [0,.33,.67].map(o=>.5+.5*Math.cos(6.2832*(x+o)));}
+
+// state machine
+const stateEl=document.getElementById('state'),act=document.getElementById('act'),auto=document.getElementById('auto');
+const DUR={liquid:13,freeze:75,solid:6,melt:6};
+let mode='liquid',mt=0,time=0,frozen=0,fcount=0;
+const LABEL={liquid:'流体',freeze:'凝固中',solid:'固体',melt:'融解中'};
+function setMode(m){mode=m;mt=0;stateEl.textContent=LABEL[m];act.textContent=(m==='liquid'||m==='melt')?'冷やす':(m==='freeze'?'核を足す':'溶かす');}
+function seedAt(x,y){run('seed',pha.w,u=>{gl.uniform1i(u.uT,tex(pha.r));gl.uniform2f(u.uP,x,y);gl.uniform1f(u.uR,.00004);gl.uniform1f(u.uO,Math.random());});pha.swap();}
+function startFreeze(pts){setMode('freeze');frozen=0;(pts||[]).forEach(p=>seedAt(p[0],p[1]));}
+function clearPhase(){[pha.r,pha.w].forEach(t=>{gl.bindFramebuffer(gl.FRAMEBUFFER,t.f);gl.viewport(0,0,t.w,t.h);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);});}
+act.addEventListener('click',()=>{if(mode==='liquid'||mode==='melt'){if(mode==='melt')clearPhase();startFreeze();}else if(mode==='freeze')seedAt(Math.random(),Math.random());else setMode('melt');});
+
+// pointer
+let down=null;const splats=[];
+function uvOf(e){const r=cv.getBoundingClientRect();return [(e.clientX-r.left)/r.width,1-(e.clientY-r.top)/r.height];}
+cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);const p=uvOf(e);down={p,last:p,moved:0,t:performance.now()};});
+cv.addEventListener('pointermove',e=>{if(!down)return;const p=uvOf(e);const dx=p[0]-down.last[0],dy=p[1]-down.last[1];
+  down.moved+=Math.hypot(dx,dy);down.last=p;splats.push([p[0],p[1],dx,dy]);});
+function up(){if(!down)return;if(down.moved<.02){const [x,y]=down.p;
+  if(mode==='liquid')startFreeze([[x,y]]);else if(mode==='melt'){clearPhase();startFreeze([[x,y]]);}
+  else if(mode==='freeze')seedAt(x,y);else setMode('melt');}
+  down=null;}
+cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',()=>down=null);
+
+function resize(){const dpr=Math.min(window.devicePixelRatio||1,2);const r=cv.getBoundingClientRect();
+  const w=Math.max(1,Math.round(r.width*dpr)),h=Math.max(1,Math.round(r.height*dpr));if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}}
+new ResizeObserver(resize).observe(cv);resize();
+
+let last=performance.now();
+function step(dt){
+  time+=dt;mt+=dt;
+  if(auto.checked){
+    if(mode==='liquid'&&mt>DUR.liquid)startFreeze();
+    else if(mode==='solid'&&mt>DUR.solid)setMode('melt');
+  }
+  if(mode==='freeze'&&(frozen>.995||mt>DUR.freeze))setMode('solid');
+  if(mode==='melt'&&mt>DUR.melt){clearPhase();setMode('liquid');}
+  const damp=1;
+
+  for(let i=0;i<NS;i++){const s=st[i];
+    S4[i*4]=.5+.33*Math.sin(s.ax*time+s.px)+.08*Math.sin(2.3*s.ax*time+s.py);
+    S4[i*4+1]=.5+.38*Math.sin(s.ay*time+s.py)+.06*Math.cos(1.7*s.ay*time);
+    S4[i*4+2]=s.s;S4[i*4+3]=0;
+    const c=film(s.hue+time*.02);C3[i*3]=c[0];C3[i*3+1]=c[1];C3[i*3+2]=c[2];}
+
+  onPair('stir',vel,(u,r)=>{gl.uniform1i(u.uV,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform4fv(u.uS,S4);gl.uniform1f(u.uDt,dt);});
+  while(splats.length){const [x,y,dx,dy]=splats.shift();
+    onPair('splat',vel,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uP,x,y);
+      gl.uniform3f(u.uC,dx*SW*28,dy*SH*28,0);gl.uniform1f(u.uR,.0012);});
+    const c=film(time*.05+x);
+    onPair('splat',dye,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uP,x,y);
+      gl.uniform3f(u.uC,c[0]*.25,c[1]*.25,c[2]*.25);gl.uniform1f(u.uR,.0004);});}
+  run('curl',crl,u=>{gl.uniform1i(u.uV,tex(vel.r));});
+  onPair('vort',vel,(u,r)=>{gl.uniform1i(u.uV,tex(r));gl.uniform1i(u.uC,tex(crl));gl.uniform1f(u.uK,9);gl.uniform1f(u.uDt,dt);});
+  run('div',dvg,u=>{gl.uniform1i(u.uV,tex(vel.r));});
+  onPair('scale',prs,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1f(u.uK,.8);});
+  for(let i=0;i<20;i++)onPair('press',prs,(u,r)=>{gl.uniform1i(u.uP,tex(r));gl.uniform1i(u.uDv,tex(dvg));});
+  onPair('grad',vel,(u,r)=>{gl.uniform1i(u.uP,tex(prs.r));gl.uniform1i(u.uV,tex(r));});
+  onPair('advect',vel,(u,r)=>{gl.uniform1i(u.uV,tex(r));gl.uniform1i(u.uS,tex(r));gl.uniform1i(u.uPh,tex(pha.r));
+    gl.uniform2f(u.uST,1/SW,1/SH);gl.uniform1f(u.uDt,dt);gl.uniform1f(u.uDiss,.985);gl.uniform1f(u.uDamp,damp);gl.uniform1f(u.uKind,0);});
+  onPair('inject',dye,(u,r)=>{gl.uniform1i(u.uD,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform4fv(u.uS,S4);gl.uniform3fv(u.uC,C3);gl.uniform1f(u.uDt,dt);});
+  onPair('advect',dye,(u,r)=>{gl.uniform1i(u.uV,tex(vel.r));gl.uniform1i(u.uS,tex(r));gl.uniform1i(u.uPh,tex(pha.r));
+    gl.uniform2f(u.uST,1/SW,1/SH);gl.uniform1f(u.uDt,dt);gl.uniform1f(u.uDiss,.9975);gl.uniform1f(u.uDamp,1);gl.uniform1f(u.uKind,1);});
+  const pm=mode==='freeze'?1:(mode==='melt'?2:0);
+  if(pm){const cool=.5+.08*mt+.003*mt*mt;
+    onPair('phase',pha,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1i(u.uV,tex(vel.r));gl.uniform1i(u.uC,tex(crl));
+      gl.uniform2f(u.uTx,1/DW,1/DH);gl.uniform1f(u.uMode,pm);gl.uniform1f(u.uTime,time);
+      gl.uniform1f(u.uRate,pm===1?Math.min(1,dt*60*.6):dt*.5);gl.uniform1f(u.uCool,cool);
+      gl.uniform1f(u.uFlank,pm===1?Math.min(1,.25+.0006*mt*mt):0);gl.uniform1f(u.uNuc,.004*dt*60);});
+    if(pm===1&&++fcount%15===0){run('frac',fracT,u=>{gl.uniform1i(u.uT,tex(pha.r));gl.uniform2f(u.uN,FN[0],FN[1]);});
+      gl.readPixels(0,0,FN[0],FN[1],gl.RGBA,gl.UNSIGNED_BYTE,fracBuf);let a=0;for(let i=0;i<fracBuf.length;i+=4)a+=fracBuf[i];
+      frozen=a/(255*FN[0]*FN[1]);stateEl.textContent='凝固中 '+Math.round(frozen*100)+'%';}}
+}
+function frame(now){
+  const dt=Math.min((now-last)/1000,1/30);last=now;
+  step(dt);
+  run('show',null,u=>{gl.uniform1i(u.uD,tex(dye.r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uDT,1/DW,1/DH);gl.uniform1f(u.uTime,time);});
+  if(snapReq){snapReq=false;const w0=cv.width,h0=cv.height;cv.width=1080;cv.height=1920;
+    run('show',null,u=>{gl.uniform1i(u.uD,tex(dye.r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uDT,1/DW,1/DH);gl.uniform1f(u.uTime,time);});
+    cv.toBlob(b=>saveStill(b),'image/png');cv.width=w0;cv.height=h0;}
+  requestAnimationFrame(frame);
+}
+// saving: inside claude.ai use the downloads capability; on a normal web page use a plain download link
+async function getSaver(){
+  try{if(window.claude&&window.claude.use){const d=await window.claude.use('downloads');if(d)return d;}}catch(e){}
+  return {save:async({filename,data})=>{const url=URL.createObjectURL(data);const a=document.createElement('a');
+    a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);return {status:'saved'};}};
+}
+// still capture (1080x1920 PNG)
+let snapReq=false;
+document.getElementById('snap').addEventListener('click',()=>{snapReq=true;});
+async function saveStill(blob){
+  if(!blob){recMsg.textContent='静止画を作れませんでした。';return;}
+  const name='solid-universe-'+stamp()+'.png';
+  const dl=await getSaver();
+  if(!dl){showStill(blob,'この表示では保存できないため、下に表示だけしています（長押しで保存できる場合があります）。');return;}
+  try{await dl.save({filename:name,data:blob});recMsg.textContent='保存しました（'+name+'）';}
+  catch(e){if(e&&e.code==='declined')recMsg.textContent='保存を取りやめました。';
+    else if(e&&e.code==='rate_limited')recMsg.textContent='別の保存確認が開いています。閉じてからもう一度押してください。';
+    else showStill(blob,'保存できませんでした（'+((e&&e.code)||'不明')+'）。下に表示だけしています。');}
+}
+function showStill(blob,msg){recMsg.textContent=msg;let im=document.getElementById('still');
+  if(!im){im=document.createElement('img');im.id='still';im.className='prev';im.alt='キャプチャした静止画';recMsg.after(im);}
+  im.src=URL.createObjectURL(blob);}
+// recording
+const recBtn=document.getElementById('rec'),recMsg=document.getElementById('recmsg');
+let rec=null,chunks=[],recT0=0,recTimer=0,mime='',ext='webm';
+const MAXS=90;
+if(!cv.captureStream||!window.MediaRecorder){recBtn.hidden=true;}
+function pickMime(){const c=['video/mp4;codecs=avc1','video/mp4','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'];
+  for(const m of c)if(MediaRecorder.isTypeSupported(m))return m;return '';}
+function stamp(){const d=new Date(),z=n=>String(n).padStart(2,'0');return d.getFullYear()+z(d.getMonth()+1)+z(d.getDate())+'-'+z(d.getHours())+z(d.getMinutes())+z(d.getSeconds());}
+async function finish(){
+  const blob=new Blob(chunks,{type:mime||'video/webm'});chunks=[];
+  const name='solid-universe-'+stamp()+'.'+ext;
+  recMsg.textContent='保存の確認を待っています…';
+  const dl=await getSaver();
+  if(!dl){showPreview(blob,'この表示では保存できないため、下に再生だけ出しています。');return;}
+  try{await dl.save({filename:name,data:blob});recMsg.textContent='保存しました（'+name+'）';}
+  catch(e){
+    if(e&&e.code==='declined')recMsg.textContent='保存を取りやめました。';
+    else if(e&&e.code==='rate_limited')recMsg.textContent='別の保存確認が開いています。閉じてからもう一度録画してください。';
+    else showPreview(blob,'保存できませんでした（'+((e&&e.code)||'不明')+'）。下に再生だけ出しています。');
+  }
+}
+function showPreview(blob,msg){recMsg.textContent=msg;let v=document.getElementById('prev');
+  if(!v){v=document.createElement('video');v.id='prev';v.className='prev';v.controls=true;v.loop=true;v.playsInline=true;recMsg.after(v);}
+  v.src=URL.createObjectURL(blob);}
+recBtn.addEventListener('click',()=>{
+  if(rec){rec.stop();return;}
+  mime=pickMime();ext=mime.startsWith('video/mp4')?'mp4':'webm';
+  const stream=cv.captureStream(30);
+  try{rec=new MediaRecorder(stream,mime?{mimeType:mime,videoBitsPerSecond:8e6}:{videoBitsPerSecond:8e6});}
+  catch(e){recMsg.textContent='この端末では録画を開始できませんでした。';rec=null;return;}
+  chunks=[];rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};
+  rec.onstop=()=>{clearInterval(recTimer);rec=null;recBtn.textContent='録画';recBtn.classList.remove('rec-on');stream.getTracks().forEach(t=>t.stop());finish();};
+  rec.start();recT0=performance.now();recBtn.textContent='停止';recBtn.classList.add('rec-on');
+  recTimer=setInterval(()=>{const t=(performance.now()-recT0)/1000;recMsg.textContent='● 録画中 '+t.toFixed(0)+' 秒（最長'+MAXS+'秒）';if(t>=MAXS&&rec)rec.stop();},250);
+});
+setMode('liquid');
+requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
