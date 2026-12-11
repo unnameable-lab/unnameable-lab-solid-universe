@@ -98,7 +98,7 @@ splat:H+`uniform sampler2D uT,uPh;uniform vec2 uP;uniform vec3 uC;uniform float 
 void main(){vec2 d=(vUv-uP)*vec2(${AR},1.);float m=1.-smoothstep(.15,.6,texture(uPh,vUv).r);
  o=texture(uT,vUv)+vec4(uC*exp(-dot(d,d)/uR)*m,0.);}`,
 seed:H+`uniform sampler2D uT;uniform vec2 uP;uniform float uR,uO;
-void main(){vec2 d=(vUv-uP)*vec2(${AR},1.);vec4 s=texture(uT,vUv);if(dot(d,d)<uR)s=vec4(1.,uO,0.,1.);o=s;}`,
+void main(){vec2 d=(vUv-uP)*vec2(${AR},1.);vec4 s=texture(uT,vUv);if(dot(d,d)<uR)s=vec4(1.,uO,0.,2.);o=s;}`,
 stir:H+`uniform sampler2D uV,uPh;uniform vec4 uS[${NS}];uniform float uDt;
 void main(){vec2 v=texture(uV,vUv).xy;float m=1.-smoothstep(.15,.6,texture(uPh,vUv).r);
  for(int i=0;i<${NS};i++){vec2 d=(vUv-uS[i].xy)*vec2(${AR},1.);float r2=dot(d,d);
@@ -126,7 +126,7 @@ press:H+`uniform sampler2D uP,uDv;void main(){float L=texture(uP,vL).x,R=texture
  o=vec4((L+R+B+T-texture(uDv,vUv).x)*.25,0.,0.,1.);}`,
 grad:H+`uniform sampler2D uP,uV;void main(){float L=texture(uP,vL).x,R=texture(uP,vR).x,T=texture(uP,vT).x,B=texture(uP,vB).x;
  o=vec4(texture(uV,vUv).xy-vec2(R-L,T-B),0.,1.);}`,
-phase:H+`uniform sampler2D uT,uV,uC,uM;uniform vec2 uTx;uniform float uMode,uTime,uRate,uCool,uNuc,uFlank;
+phase:H+`uniform sampler2D uT,uV,uC,uM;uniform vec2 uTx;uniform float uMode,uTime,uRate,uCool,uNuc,uNucS,uHeartS,uFlank;
 // freezing is decided by the flow: drive = undercooling - mixing (speed + vorticity) - latent heat of fresh neighbours
 void main(){vec4 s=texelFetch(uT,ivec2(gl_FragCoord.xy),0); // exact: a filtered read leaked a trace of r (and orientation 0) into liquid cells next to the solid
  if(uMode>.5&&uMode<1.5){
@@ -142,15 +142,17 @@ void main(){vec4 s=texelFetch(uT,ivec2(gl_FragCoord.xy),0); // exact: a filtered
     vec4 n=texelFetch(uT,q,0);if(i>=8)heat+=n.b;
     if(n.r>.6){float th=atan(-dv.y,-dv.x);float pref=pow(abs(cos(3.*(th-n.g*1.0472))),6.);
      float p=uFlank+(1.-uFlank)*pref;if(p>best){best=p;ori=n.g;}}}
-   float sc=texture(uM,vUv).r;
+   vec2 mm=texture(uM,vUv).rg;float sc=mm.x,hm=mm.y;
    float drive=uCool-mixR-2.2*heat/8.;
    float hh=hash(vUv*vec2(913.,577.)+fract(uTime*7.13)*31.);
    // scars pin the front (growth slows to 40% on a scar) and make nucleation easier there (lower threshold, up to 7x rate)
    if(best>0.&&hh<uRate*best*smoothstep(0.,2.5,drive)*(1.-.6*sc)){
      s.r=.25;s.b=1.;s.g=ori;
      if(hash(vUv*vec2(37.,91.)+fract(uTime))<.0006)s.g=hash(vUv+fract(uTime*.37));}
+   // hearts: where earlier grains were born. They fire first, so the grains (and their boundaries) come back in the same places
+   else if(hm>.05&&drive>.8-.8*hm&&hash(vUv*vec2(59.,113.)+fract(uTime*5.3))<.4*uNuc*uHeartS*hm*hm*hm){s.r=.25;s.b=1.;s.g=hash(vUv*7.7+fract(uTime));s.a=3.;}
    else if(drive>.8-.6*sc&&hh>.999){
-     if(hash(vUv*vec2(171.,53.)+fract(uTime*3.7))<uNuc*min(drive-.8,1.)*(1.+6.*sc)){s.r=.25;s.b=1.;s.g=hash(vUv*3.1+fract(uTime));}}
+     if(hash(vUv*vec2(171.,53.)+fract(uTime*3.7))<uNuc*uNucS*min(drive-.8,1.)*(1.+6.*sc)){s.r=.25;s.b=1.;s.g=hash(vUv*3.1+fract(uTime));s.a=2.;}}
   }
  }else if(uMode>1.5){
   float n=vnoise(vUv*vec2(6.,10.)+uTime*.2);
@@ -164,11 +166,19 @@ float bnd(vec2 uv){vec4 c=texture(uPh,uv);if(c.r<.9)return 0.;
  float dr=abs(r.g-c.g),dt=abs(t.g-c.g);dr=min(dr,1.-dr);dt=min(dt,1.-dt);
  return max(dr*step(.9,r.r),dt*step(.9,t.r));}
 void main(){float b=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++)b=max(b,bnd(vUv+vec2(i,j)*uTx));
- b=smoothstep(.04,.1,b);o=vec4(min(1.,.92*texture(uM,vUv).r+.2*b),0.,0.,1.);}`,
+ b=smoothstep(.04,.1,b);
+ // hearts (a cone around each nucleus, so they keep firing at the centre): alpha 2 = a new nucleus (or a tap), alpha 3 = a heart that fired again. Re-fired hearts are kept, one-off ones fade within a few cycles
+ float h=0.;ivec2 c=ivec2(gl_FragCoord.xy),N=textureSize(uPh,0)-1;
+ for(int j=-3;j<=3;j++)for(int i=-3;i<=3;i++)if(i*i+j*j<=9){float a=texelFetch(uPh,clamp(c+ivec2(i,j),ivec2(0),N),0).a;h=max(h,(a>2.5?.4:(a>1.5?.2:0.))*(1.-length(vec2(i,j))/3.5));}
+ vec4 m=texture(uM,vUv);o=vec4(min(1.,.92*m.r+.2*b),min(1.,.7*m.g+h),0.,1.);}`,
 frac:H+`uniform sampler2D uT;uniform vec2 uN;
 void main(){vec2 cell=floor(gl_FragCoord.xy);float a=0.;
  for(int j=0;j<6;j++)for(int i=0;i<6;i++){vec2 uv=(cell+(vec2(i,j)+.5)/6.)/uN;a+=step(.9,texture(uT,uv).r);}
  o=vec4(a/36.,0.,0.,1.);}`,
+hfrac:H+`uniform sampler2D uT;uniform vec2 uN;
+void main(){vec2 cell=floor(gl_FragCoord.xy);float a=0.;
+ for(int j=0;j<12;j++)for(int i=0;i<12;i++){vec2 uv=(cell+(vec2(i,j)+.5)/12.)/uN;a+=step(.3,texture(uT,uv).g);}
+ o=vec4(a/144.,0.,0.,1.);}`,
 show:H+`uniform sampler2D uD,uPh,uM;uniform vec2 uDT;uniform float uTime;
 float lum(vec2 uv){vec3 c=texture(uD,uv).rgb;return dot(1.-exp(-c*1.4),vec3(.3,.5,.2));}
 void main(){
@@ -182,7 +192,7 @@ void main(){
  vec3 liq=mix(c,iri*c*1.7,.35)+pow(max(dot(reflect(-L,nl),V),0.),30.)*.25*h;
  // scars left by earlier crystals: pale etched lines in the liquid
  float sc=texture(uM,vUv).r;
- liq+=vec3(.55,.68,.78)*.18*sqrt(sc);
+ liq+=vec3(.55,.68,.78)*(.07*sqrt(sc)+.2*smoothstep(.3,.9,sc)); // the web stays faint, lines that keep coming back get brighter
  // solid: polished crystal section, each grain tinted by its orientation (crossed-polar look)
  float o_=ph.g;
  vec3 ns=normalize(vec3(-g*14.+.09*vec2(cos(o_*6.2832),sin(o_*6.2832)),1.));
@@ -249,8 +259,13 @@ let mode='liquid',mt=0,time=0,frozen=0,fcount=0;
 const LABEL={liquid:'流体',freeze:'凝固中',solid:'固体',melt:'融解中'};
 function setMode(m){if(m==='melt'&&mode==='solid')etch();mode=m;mt=0;stateEl.textContent=LABEL[m];act.textContent=(m==='liquid'||m==='melt')?'冷やす':(m==='freeze'?'核を足す':'溶かす');}
 // scars: a fixed map in the container, never cleared; each melt keeps 92% of the old scars and adds 20% of the current grain boundaries
-let cycles=0;
-function etch(){onPair('scar',mem,(u,r)=>{gl.uniform1i(u.uM,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uTx,1/DW,1/DH);});cycles++;}
+// hearts: roughly 15 cells of the heart map per remembered nucleus. The more hearts, the fewer new nuclei;
+// past about 100 hearts they also fire more slowly, so some get overgrown and fade (aim: about 100 grains)
+let cycles=0,hearts=0,nucS=1,heartS=1;
+function etch(){onPair('scar',mem,(u,r)=>{gl.uniform1i(u.uM,tex(r));gl.uniform1i(u.uPh,tex(pha.r));gl.uniform2f(u.uTx,1/DW,1/DH);});cycles++;
+  run('hfrac',fracT,u=>{gl.uniform1i(u.uT,tex(mem.r));gl.uniform2f(u.uN,FN[0],FN[1]);});
+  gl.readPixels(0,0,FN[0],FN[1],gl.RGBA,gl.UNSIGNED_BYTE,fracBuf);let a=0;for(let i=0;i<fracBuf.length;i+=4)a+=fracBuf[i];
+  hearts=a/(255*FN[0]*FN[1])*DW*DH/15;nucS=Math.max(.1,1-hearts/100);heartS=Math.min(1,100/Math.max(hearts,1));}
 function seedAt(x,y){run('seed',pha.w,u=>{gl.uniform1i(u.uT,tex(pha.r));gl.uniform2f(u.uP,x,y);gl.uniform1f(u.uR,.00004);gl.uniform1f(u.uO,Math.random());});pha.swap();}
 function startFreeze(pts){setMode('freeze');frozen=0;(pts||[]).forEach(p=>seedAt(p[0],p[1]));}
 function clearPhase(){[pha.r,pha.w].forEach(t=>{gl.bindFramebuffer(gl.FRAMEBUFFER,t.f);gl.viewport(0,0,t.w,t.h);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);});}
@@ -312,7 +327,7 @@ function step(dt){
     onPair('phase',pha,(u,r)=>{gl.uniform1i(u.uT,tex(r));gl.uniform1i(u.uV,tex(vel.r));gl.uniform1i(u.uC,tex(crl));gl.uniform1i(u.uM,tex(mem.r));
       gl.uniform2f(u.uTx,1/DW,1/DH);gl.uniform1f(u.uMode,pm);gl.uniform1f(u.uTime,time);
       gl.uniform1f(u.uRate,pm===1?Math.min(1,dt*60*.6):dt*.5);gl.uniform1f(u.uCool,cool);
-      gl.uniform1f(u.uFlank,pm===1?Math.min(1,.25+.0006*mt*mt):0);gl.uniform1f(u.uNuc,.004*dt*60);});
+      gl.uniform1f(u.uFlank,pm===1?Math.min(1,.25+.0006*mt*mt):0);gl.uniform1f(u.uNuc,.004*dt*60);gl.uniform1f(u.uNucS,nucS);gl.uniform1f(u.uHeartS,heartS);});
     if(pm===1&&++fcount%15===0){run('frac',fracT,u=>{gl.uniform1i(u.uT,tex(pha.r));gl.uniform2f(u.uN,FN[0],FN[1]);});
       gl.readPixels(0,0,FN[0],FN[1],gl.RGBA,gl.UNSIGNED_BYTE,fracBuf);let a=0;for(let i=0;i<fracBuf.length;i+=4)a+=fracBuf[i];
       frozen=a/(255*FN[0]*FN[1]);stateEl.textContent='凝固中 '+Math.round(frozen*100)+'%';}}
